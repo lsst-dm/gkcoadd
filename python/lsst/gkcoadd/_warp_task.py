@@ -44,7 +44,6 @@ from lsst.images import (
     Ellipse,
     Image,
     Mask,
-    MaskPlane,
     MaskSchema,
     NoOverlapError,
     Polygon,
@@ -55,7 +54,7 @@ from lsst.images import (
     VisitImage,
 )
 from lsst.images.cells import CellGrid, CellIJ, PatchDefinition
-from lsst.pex.config import Config, DictField, Field, ListField, RangeField
+from lsst.pex.config import Config, Field, ListField, RangeField
 from lsst.pipe.base import InvalidQuantumError, NoWorkFound, Task, UpstreamFailureNoWorkFound
 
 from ._cell_kernel import CellKernelWorkspace
@@ -88,20 +87,6 @@ class GaussianKaiserWarpConfig(Config):
         "used as the warping/convolution kernel.",
         default=4.5,
         dtype=float,
-    )
-    bad_mask_planes = DictField[str, str](
-        "Mask planes that mark pixels considered unusable by this algorithm. "
-        "These pixels must still be populated with finite values (e.g. by "
-        "interpolation).  Dictionary values are descriptions.",
-        keytype=str,
-        itemtype=str,
-        # TODO[deferred]: check this list more thoroughly against real images
-        default={
-            "NO_DATA": "There was no data for this pixel in this detector.",
-            "INTERPOLATED": "This pixel's value was interpolated prior to warping.",
-            "CLIPPED": "An artifact was detected on this pixel when comparing warps.",
-            "SATURATED": "This pixel was saturated.",
-        },
     )
     psf_image_size = Field[int](
         "Size of output warped/convolved PSF images (in both X and Y).",
@@ -144,33 +129,21 @@ class GaussianKaiserWarpConfig(Config):
         dtype=int,
         default=0,
     )
-
-    def validate(self) -> None:
-        super().validate()
-        if "NO_DATA" not in self.bad_mask_planes:
-            raise ValueError("The special NO_DATA plane must always be in bad_mask_planes.")
+    mask_kernel_size = Field[int](
+        "Size in detector pixels of the square footprint used to dilate the mask.",
+        dtype=int,
+        default=2,
+    )
 
 
 class GaussianKaiserWarpTask(Task):
-    """A task for fused Gaussian-convolution/warping.
-
-    Parameters
-    ----------
-    config
-        Configuration for the task.
-    **kwargs
-        Forwarded to `lsst.pipe.base.Task`.
-    """
+    """A task for fused Gaussian-convolution/warping."""
 
     _DefaultName: ClassVar[str] = "warp"
     ConfigClass: ClassVar[type[GaussianKaiserWarpConfig]] = GaussianKaiserWarpConfig
 
     config: GaussianKaiserWarpConfig
     log: LsstLogAdapter
-
-    def __init__(self, config: Config | None = None, **kwargs: Any):
-        super().__init__(config, **kwargs)
-        self.mask_schema = MaskSchema([MaskPlane(k, v) for k, v in self.config.bad_mask_planes.items()])
 
     def run(
         self,
@@ -188,7 +161,8 @@ class GaussianKaiserWarpTask(Task):
         ----------
         visit_image
             The input image to warp.  Expected to already have calibrated
-            pixel units.
+            pixel units.  Must cover the entire detector.  Bad pixels should
+            already be interpolated to a reasonable value.
         patch
             The definition of the cell grid for PSF (and other) approximations,
             along with identifiers for this patch.
@@ -200,7 +174,7 @@ class GaussianKaiserWarpTask(Task):
         calibration_scaling
             A rendered image of the mapping from instrumental units (as used
             by `lsst.images.ObservationSummaryStats` fields) to the visit
-            image's calibrated units.  Computed on first use if not provided.
+            image's calibrated units.  Computed if not provided.
 
         Returns
         -------
@@ -215,17 +189,30 @@ class GaussianKaiserWarpTask(Task):
         detector_to_tract = visit_image.sky_projection.pixel_to_sky_transform.then(
             sky_projection.sky_to_pixel_transform
         )
+        if "NO_DATA" not in visit_image.mask.schema:
+            raise InvalidQuantumError("The NO_DATA plane is not present in the input mask schema.")
         workspace = _PatchWarpWorkspace.make_empty(
             patch,
             sky_projection,
             len(self.config.noise_realization_sources),
-            mask_schema=self.mask_schema,
+            mask_schema=visit_image.mask.schema,
             psf_shape=YX(y=self.config.psf_image_size, x=self.config.psf_image_size),
         )
         overlap_region = self._compute_coarse_patch_overlap(visit_image.bounds, patch, detector_to_tract)
+        if calibration_scaling is None:
+            if visit_image.photometric_scaling is None:
+                raise UpstreamFailureNoWorkFound("Visit image has no photometric calibration.")
+            calibration_scaling = visit_image.photometric_scaling.render(visit_image.bbox, dtype=np.float32)
         # Noise realizations cover the full detector and are generated up
         # front, so cells and patches sharing a detector share the same noise.
         noise_realizations = self._generate_noise(visit_image, calibration_scaling=calibration_scaling)
+        # We need to calibrate the mean variance from the summary statistics.
+        # It would be slightly better to calibrate at the pixel level and then
+        # compute the mean variance, but it's more important to be consistent
+        # about using the same summary statistic.
+        if not np.isfinite(visit_image.summary_stats.meanVar):
+            raise UpstreamFailureNoWorkFound("Visit image has no mean-variance summary statistic.")
+        constant_variance = np.mean(calibration_scaling.array**2) * visit_image.summary_stats.meanVar
         for cell_index in patch.cells:
             cell_bbox = patch.cells.bbox_of(cell_index)
             if not overlap_region.intersects(cell_bbox.to_polygon()):
@@ -238,6 +225,7 @@ class GaussianKaiserWarpTask(Task):
                     visit_image,
                     noise_realizations,
                     detector_to_tract,
+                    constant_variance=constant_variance,
                     cell_index=cell_index,
                 )
             except _SkipCellError as err:
@@ -274,9 +262,7 @@ class GaussianKaiserWarpTask(Task):
         overlap_region.prepare()
         return overlap_region
 
-    def _generate_noise(
-        self, visit_image: VisitImage, calibration_scaling: Image | None = None
-    ) -> list[Image]:
+    def _generate_noise(self, visit_image: VisitImage, calibration_scaling: Image) -> list[Image]:
         """Generate full-detector noise images.
 
         Parameters
@@ -287,7 +273,7 @@ class GaussianKaiserWarpTask(Task):
         calibration_scaling
             A rendered image of the mapping from instrumental units (as used
             by `lsst.images.ObservationSummaryStats` fields) to the visit
-            image's calibrated units.  Computed on first use if not provided.
+            image's calibrated units.
         """
         result: list[Image] = []
         if (visit_id := visit_image.obs_info.visit_id) is None:
@@ -317,12 +303,6 @@ class GaussianKaiserWarpTask(Task):
                 case _:
                     raise ValueError(f"Unknown noise source: {noise_source!r}.")
             if not is_calibrated:
-                if calibration_scaling is None:
-                    if visit_image.photometric_scaling is None:
-                        raise UpstreamFailureNoWorkFound("Visit image has no photometric calibration.")
-                    calibration_scaling = visit_image.photometric_scaling.render(
-                        visit_image.bbox, dtype=np.float32
-                    )
                 array *= calibration_scaling.array
             result.append(
                 Image(
@@ -341,6 +321,7 @@ class GaussianKaiserWarpTask(Task):
         visit_image: VisitImage,
         noise_realizations: list[Image],
         detector_to_tract: Transform[DetectorFrame, TractFrame],
+        constant_variance: float,
         cell_index: CellIJ,
     ) -> None:
         overlap, contained = self._compute_cell_overlap(
@@ -368,7 +349,7 @@ class GaussianKaiserWarpTask(Task):
             detector_to_tract.apply_inverse(tract_eval_point.map(float)),
             cell_index,
         )
-        # We take the hull of the transformed cell bbox with the PSF image one
+        # We take the hull of the transformed cell bbox with the PSF image bbox
         # to guard against cases where the PSF is very large and/or was
         # evaluated close to the edge of the cell, and then we pad to the
         # kernel's support. We only want to evaluate the coordinate transform
@@ -381,8 +362,8 @@ class GaussianKaiserWarpTask(Task):
             visit_image,
             psf_image,
             bbox=padded_input_bbox,
-            bad_mask_planes=list(self.config.bad_mask_planes.keys()),
             noise_realizations=noise_realizations,
+            constant_variance=constant_variance,
         )
         self._render_warp_kernel(input_workspace.warp_kernel, psf_ellipse)
         # Transform all of the points in the cell.
@@ -642,6 +623,14 @@ class GaussianKaiserWarpTask(Task):
             Arrays with the input pixel coordinate values for ``psf``
             and ``warp_kernel`` output pixels; shapes are the same as those
             output images.
+
+        Notes
+        -----
+        This warps all image planes with a separable Gaussian defined by
+        ``kernel_ellipse`` (i.e. it ignores ``kernel_ellipse.xy``), effecting
+        convolving at the same time it resamples.  The `lsst.images.Mask`
+        pixels are dilated instead with width
+        `GaussianKaiserWarpConfig.mask_kernel_size`.
         """
         raise NotImplementedError("TODO")
 
@@ -666,43 +655,33 @@ class _SingleCellWarpWorkspace(BaseWarpImage[Image]):
         visit_image: VisitImage,
         psf_image: Image,
         bbox: Box,
-        bad_mask_planes: Sequence[str],
         noise_realizations: Sequence[Image],
+        constant_variance: float,
     ) -> _SingleCellWarpWorkspace:
         # 'Any' here silences MyPy grumpiness about using **kwargs.
         common_kwargs: Any = {"dtype": np.float32, "bbox": bbox, "sky_projection": visit_image.sky_projection}
         result = cls(
             {
                 "image": visit_image.image.padded_to(bbox),
-                # always_copy: the NO_DATA marking below must not write
-                # through into the visit image when bbox fits inside it.
+                # always_copy mask and variance so we can mutate them later.
                 "mask": visit_image.mask.padded_to(bbox, ["NO_DATA"], always_copy=True),
-                # TODO: 'inf' as a fill value is problematic here, because the
-                # kernel will spread it around.  We need a scheme for using
-                # 'coverage' to inflate variances in the coadd sum instead.
-                # I hope that doesn't require a variance-coverage plane.
-                "variance": visit_image.variance.padded_to(bbox, math.inf),
-                "coverage": Image(1.0, unit=None, **common_kwargs),
-                "image_guess": Image(0.0, unit=visit_image.unit, **common_kwargs),
+                "constant_variance": constant_variance,
+                "residual_variance": visit_image.variance.padded_to(
+                    bbox, fill=constant_variance, always_copy=True
+                ),
                 "noise_realizations": [r.padded_to(bbox) for r in noise_realizations],
-                "noise_guesses": [
-                    Image(0.0, unit=visit_image.unit, **common_kwargs) for _ in noise_realizations
-                ],
                 "psf": psf_image.padded_to(bbox).view(sky_projection=visit_image.sky_projection),
                 "warp_kernel": Image(0.0, unit=None, **common_kwargs),
             }
         )
+        # TODO: we might need to set missing-pixel residual variances to zero
+        # here, depending on what we require of inputs and do to bad pixels
+        # during coaddition later.
+        result.residual_variance.array -= constant_variance
         # Pixels outside the bounds should generally be marked NO_DATA
-        # already, but make sure; no bbox fast path, since it would miss
-        # pixels outside a polygonal bounds.
+        # already; this is defensive.
         out_of_bounds = np.logical_not(visit_image.bounds.contains(bbox.meshgrid()))
         result.mask.set("NO_DATA", out_of_bounds)
-        bad_bitmask = result.mask.schema.bitmask(*bad_mask_planes)
-        bad_pixels = (result.mask.array & bad_bitmask).any(axis=-1)
-        result.coverage.array[bad_pixels] = 0
-        result.image_guess.array[bad_pixels] = result.image.array[bad_pixels]
-        for r, g in zip(result.noise_realizations, result.noise_guesses):
-            g.array[bad_pixels] = r.array[bad_pixels]
         return result
 
     def _make_modified(self, fields: WarpFields) -> _SingleCellWarpWorkspace:
@@ -737,13 +716,9 @@ class _PatchWarpWorkspace(BaseWarpImage[CellKernelWorkspace]):
                     bbox=patch.outer_bbox,
                     sky_projection=sky_projection,
                 ),
-                "variance": Image(np.inf, unit=astropy.units.nJy**2, **common_kwargs),
-                "coverage": Image(0.0, unit=None, **common_kwargs),
-                "image_guess": Image(0.0, unit=astropy.units.nJy, **common_kwargs),
+                "constant_variance": 0.0,
+                "residual_variance": Image(0.0, unit=astropy.units.nJy**2, **common_kwargs),
                 "noise_realizations": [
-                    Image(0.0, unit=astropy.units.nJy, **common_kwargs) for _ in range(n_noise_realizations)
-                ],
-                "noise_guesses": [
                     Image(0.0, unit=astropy.units.nJy, **common_kwargs) for _ in range(n_noise_realizations)
                 ],
                 "psf": CellKernelWorkspace.make_empty(psf_shape, patch.cells),
@@ -771,7 +746,7 @@ class _PatchWarpWorkspace(BaseWarpImage[CellKernelWorkspace]):
         return self._missing
 
     # Not accepting Box or EllipsisType here is a deliberate Liskov violation;
-    # it's a smaller price to pay than not inheriting from MaskedImage or
+    # it's a smaller price to pay than not inheriting from GeneralizedImage or
     # implementing Box slicing that nothing would use.
     def __getitem__(self, index: CellIJ) -> _SingleCellWarpWorkspace:  # type: ignore[override]
         bbox = self.grid.bbox_of(index)
@@ -800,11 +775,9 @@ class _PatchWarpWorkspace(BaseWarpImage[CellKernelWorkspace]):
             {
                 "image": self.image,
                 "mask": self.mask,
-                "variance": self.variance,
-                "coverage": self.coverage,
-                "image_guess": self.image_guess,
+                "constant_variance": self.constant_variance,
+                "residual_variance": self.residual_variance,
                 "noise_realizations": list(self.noise_realizations),
-                "noise_guesses": list(self.noise_guesses),
                 "psf": self.psf.finish(self.missing.keys()),
                 "warp_kernel": self.warp_kernel.finish(self.missing.keys()),
             },

@@ -24,15 +24,16 @@ from __future__ import annotations
 __all__ = ("BaseWarpImage", "MissingCellReason", "WarpFields", "WarpedImage")
 
 import enum
+import itertools
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from types import EllipsisType
-from typing import Self, TypedDict, cast, final
+from typing import Any, Self, TypedDict, cast, final
 
 import astropy.units
 from astro_metadata_translator import ObservationInfo
 
-from lsst.images import Box, Image, Mask, MaskedImage, SkyProjection, TractFrame
+from lsst.images import Box, GeneralizedImage, Image, Mask, SkyProjection, TractFrame
 from lsst.images.cells import CellGrid, CellGridBounds, PatchDefinition
 
 from ._cell_kernel import CellKernel, CellKernelWorkspace
@@ -45,11 +46,9 @@ class WarpFields[K: CellKernel | CellKernelWorkspace | Image](TypedDict):
 
     image: Image
     mask: Mask
-    variance: Image
-    coverage: Image
-    image_guess: Image
+    constant_variance: float
+    residual_variance: Image
     noise_realizations: list[Image]
-    noise_guesses: list[Image]
     psf: K
     warp_kernel: K
 
@@ -78,16 +77,16 @@ class MissingCellReason(enum.StrEnum):
     """The PSF was too large."""
 
 
-class BaseWarpImage[K: CellKernel | CellKernelWorkspace | Image](MaskedImage, ABC):
+class BaseWarpImage[K: CellKernel | CellKernelWorkspace | Image](GeneralizedImage, ABC):
     """A single-visit, single-detector image with the planes needed for
     warping and coaddition.
 
     Parameters
     ----------
     fields
-        The fields for this object.  Fields that are part of MaskedImage or
-        always images are checked for consistency; ``psf`` and ``warp_kernel``
-        correctness is the responsibility of the (subclass) caller.
+        The fields for this object.  Fields that are always images are checked
+        for consistency; ``psf`` and ``warp_kernel`` correctness is the
+        responsibility of the (subclass) caller.
 
     Notes
     -----
@@ -96,63 +95,61 @@ class BaseWarpImage[K: CellKernel | CellKernelWorkspace | Image](MaskedImage, AB
     """
 
     def __init__(self, fields: WarpFields):
-        super().__init__(
-            image=fields["image"],
-            mask=fields["mask"],
-            variance=fields["variance"],
-        )
-        if self.image.unit != astropy.units.nJy:
+        self._image = fields["image"]
+        if self._image.unit != astropy.units.nJy:
             raise TypeError(
                 "The image component of an image that will be or has been warped must have nJy units."
             )
-        if self.image.sky_projection is None:
+        if self._image.sky_projection is None:
             raise TypeError(
                 "The sky_projection component of an image that will be or has been warped cannot be None."
             )
-        for name, image_field in self._iter_extra_image_fields(fields):
-            # TODO[agent]: make sure exception types align similar lsst.images
-            # existing checks.
-            if image_field.bbox != self.image.bbox:
-                raise ValueError(
-                    f"{name}.bbox {image_field.bbox} does not match the image plane's {self.image.bbox}."
-                )
-            if image_field.sky_projection != self.image.sky_projection:
-                raise ValueError(f"{name}.sky_projection does not match the image plane's sky projection.")
-            if name == "coverage":
-                if image_field.unit is not None:
-                    raise ValueError("coverage plane must have unit=None.")
-            else:
-                if image_field.unit != self.image.unit:
-                    raise ValueError(
-                        f"{name}.unit {image_field.unit} does not match the image plane's {self.image.unit}."
-                    )
-        self._coverage = fields["coverage"]
-        self._image_guess = fields["image_guess"]
-        self._noise_realizations = list(fields["noise_realizations"])
-        self._noise_guesses = list(fields["noise_guesses"])
-        if len(self._noise_realizations) != len(self._noise_guesses):
+        self._mask = fields["mask"]
+        if self._mask.bbox != self.image.bbox:
             raise ValueError(
-                f"Number of noise_realizations ({len(self._noise_realizations)}) and "
-                f"noise_guesses ({len(self._noise_guesses)}) do not agree."
+                f"mask.bbox {self._mask.bbox} does not match the image plane's {self._image.bbox}."
             )
+        if self._mask.sky_projection != self._image.sky_projection:
+            raise ValueError("mask.sky_projection does not match the image plane's sky projection.")
+        for name, field in itertools.islice(self._iter_image_fields(fields), 1, None):
+            if field.bbox != self._image.bbox:
+                raise ValueError(
+                    f"{name}.bbox {field.bbox} does not match the image plane's {self._image.bbox}."
+                )
+            if field.sky_projection != self._image.sky_projection:
+                raise ValueError(f"{name}.sky_projection does not match the image plane's sky projection.")
+            expected_unit = self._image.unit
+            if name == "residual_variance":
+                expected_unit = expected_unit**2
+            if field.unit != expected_unit:
+                raise ValueError(
+                    f"{name}.unit {field.unit} is not consistent with the {self._image.unit} image plane."
+                )
+        self._constant_variance = fields["constant_variance"]
+        self._residual_variance = fields["residual_variance"]
+        self._noise_realizations = list(fields["noise_realizations"])
         self._psf = fields["psf"]
         self._warp_kernel = fields["warp_kernel"]
 
     @property
-    def coverage(self) -> Image:
-        """Whether this pixel has valid data (1.0) or not (0.0), or the
-        kernel-weighted average of such an image post-warp
-        (`lsst.images.Image`).
-        """
-        return self._coverage
+    def image(self) -> Image:
+        """The main image plane (`~lsst.images.Image`)."""
+        return self._image
 
     @property
-    def image_guess(self) -> Image:
-        """Zero for valid data pixels, and the same value as `image` otherwise,
-        or the kernel-weighted average of such an image post-warp
-        (`lsst.images.Image`).
-        """
-        return self._image_guess
+    def mask(self) -> Mask:
+        """The mask plane (`~lsst.images.Mask`)."""
+        return self._mask
+
+    @property
+    def constant_variance(self) -> float:
+        """The stationary part of the variance (`float`)."""
+        return self._constant_variance
+
+    @property
+    def residual_variance(self) -> Image:
+        """The nonstationary part of the variance (`~lsst.images.Image`)."""
+        return self._residual_variance
 
     @property
     def noise_realizations(self) -> Sequence[Image]:
@@ -160,14 +157,6 @@ class BaseWarpImage[K: CellKernel | CellKernelWorkspace | Image](MaskedImage, AB
         the coadd (`~collections.abc.Sequence` [`lsst.images.Image`]).
         """
         return self._noise_realizations
-
-    @property
-    def noise_guesses(self) -> Sequence[Image]:
-        """A sequence of images analogous to `image_guess`, with elements
-        corresponding to `noise_realizations`
-        (`~collections.abc.Sequence` [`lsst.images.Image`]).
-        """
-        return self._noise_guesses
 
     @property
     def psf(self) -> K:
@@ -182,9 +171,21 @@ class BaseWarpImage[K: CellKernel | CellKernelWorkspace | Image](MaskedImage, AB
         return self._warp_kernel
 
     @property
+    def bbox(self) -> Box:
+        """The bounding box shared by all image planes (`~lsst.images.Box`)."""
+        return self._image.bbox
+
+    @property
     def unit(self) -> astropy.units.UnitBase:
         """The units of the image plane (`astropy.units.Unit`)."""
-        return cast(astropy.units.UnitBase, super().unit)
+        return cast(astropy.units.UnitBase, self._image.unit)
+
+    @property
+    def sky_projection(self) -> SkyProjection[Any] | None:
+        """The projection that maps the pixel grid to the sky
+        (`~lsst.images.SkyProjection` | `None`).
+        """
+        return self._image.sky_projection
 
     def copy(self) -> Self:
         return self._transfer_metadata(
@@ -192,11 +193,9 @@ class BaseWarpImage[K: CellKernel | CellKernelWorkspace | Image](MaskedImage, AB
                 {
                     "image": self._image.copy(),
                     "mask": self._mask.copy(),
-                    "variance": self._variance.copy(),
-                    "coverage": self._coverage.copy(),
-                    "image_guess": self._image_guess.copy(),
+                    "constant_variance": self._constant_variance,
+                    "residual_variance": self._residual_variance.copy(),
                     "noise_realizations": [v.copy() for v in self._noise_realizations],
-                    "noise_guesses": [v.copy() for v in self._noise_guesses],
                     "psf": self._psf.copy(),
                     "warp_kernel": self._warp_kernel.copy(),
                 }
@@ -212,12 +211,11 @@ class BaseWarpImage[K: CellKernel | CellKernelWorkspace | Image](MaskedImage, AB
         return self._transfer_metadata(self._make_modified(fields), bbox=bbox)
 
     @staticmethod
-    def _iter_extra_image_fields(fields: WarpFields[K]) -> Iterator[tuple[str, Image]]:
-        for name in ("coverage", "image_guess"):
+    def _iter_image_fields(fields: WarpFields[K]) -> Iterator[tuple[str, Image]]:
+        for name in ("image", "residual_variance"):
             yield name, fields[name]
-        for name in ("noise_realizations", "noise_guesses"):
-            for n, image in enumerate(fields[name]):  # type: ignore[literal-required]
-                yield f"{name}[{n}]", image
+        for n, image in enumerate(fields["noise_realizations"]):
+            yield f"noise_realizations[{n}]", image
 
     @abstractmethod
     def _make_modified(self, fields: WarpFields) -> Self:
@@ -227,16 +225,15 @@ class BaseWarpImage[K: CellKernel | CellKernelWorkspace | Image](MaskedImage, AB
     def _slice_image_fields(self, bbox: Box) -> WarpFields:
         """Apply bounding-box slicing to the image-like fields.
 
-        The ``psf`` and ``warp_kernel`` fields are returned unmodified.
+        The ``constant_variance``, ``psf``, and ``warp_kernel`` fields are
+        returned unmodified.
         """
         return {
-            "image": self.image[bbox],
-            "mask": self.mask[bbox],
-            "variance": self.variance[bbox],
-            "coverage": self._coverage[bbox],
-            "image_guess": self._image_guess[bbox],
+            "image": self._image[bbox],
+            "mask": self._mask[bbox],
+            "constant_variance": self._constant_variance,
+            "residual_variance": self._residual_variance[bbox],
             "noise_realizations": [v[bbox] for v in self._noise_realizations],
-            "noise_guesses": [v[bbox] for v in self._noise_guesses],
             "psf": self._psf,
             "warp_kernel": self._warp_kernel,
         }
